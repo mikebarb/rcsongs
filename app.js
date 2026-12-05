@@ -1,6 +1,3 @@
-// Add version parameter to force update
-const APP_VERSION = '1.1.0'; // Change this when you update
-
 // Your main application logic goes here
 let num = 0;
 let songs;
@@ -16,51 +13,41 @@ let startX, startY, endX, endY;
 // Variable to hold the timer
 let inactivityTimer; 
 
-//window.appGlobalMap = new Map(); // For browser
 let songMapByNumber = new Map();
 
-// Construct Service Worker URL with version parameter
-const APP_URL = './sw.js?v=' + APP_VERSION;
+// Background update check state
+let swRegistration = null;          // Stored so we can trigger SW update checks on resume
+let lastBookText = null;            // Raw text of currently loaded book.json for exact change comparison
+let isCheckingForUpdate = false;    // Prevents overlapping checks
+let lastUpdateCheck = 0;            // Timestamp of last check
+const UPDATE_CHECK_COOLDOWN_MS = 5000; // Minimum gap (5s) between automatic checks
 
 // Service Worker Registration
 function registerServiceWorker() {
-    console.log('Registering Service Worker with URL:', APP_URL);
-    if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.getRegistrations().then(registrations => {
-          console.log('Active SW registrations:', registrations.length);
-          registrations.forEach(reg => {
-            console.log('SW scope:', reg.scope);
-            console.log('SW state:', reg.active?.state);
-          });
-        });
-        window.addEventListener('load', () => {
-            navigator.serviceWorker.register(APP_URL)
-                .then(registration => {
-                    // Send version to SW after registration
-                    if (registration.active) {
-                        registration.active.postMessage({
-                            type: 'SET_VERSION',
-                            version: APP_VERSION
-                        });
-                    }
-                    // Also send to waiting SW if any
-                    if (registration.waiting) {
-                        registration.waiting.postMessage({
-                            type: 'SET_VERSION', 
-                            version: APP_VERSION
-                        });
-                    }
-                    // Optional: Check for updates
-                    console.log('SW registered:', registration);
-                    registration.update();
-                })
-                .catch(registrationError => {
-                    console.log('SW registration failed: ', registrationError);
-                });
-        });
-    } else {
+    if (!('serviceWorker' in navigator)) {
         console.log('Service Workers are not supported in this browser.');
+        return;
     }
+
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let refreshing = false;
+
+    // Reload once if an updated SW takes over an existing session
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!hadController || refreshing) return;
+        refreshing = true;
+        window.location.reload();
+    });
+
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' })
+        .then(registration => {
+            swRegistration = registration;
+            console.log('SW registered:', registration.scope);
+            registration.update();
+        })
+        .catch(registrationError => {
+            console.error('SW registration failed:', registrationError);
+        });
 }
 
 // Example function
@@ -137,6 +124,13 @@ function initializeApp() {
                     swipeLeft();
                 }
             }
+        }
+    });
+
+    // Check for updated songs or service worker when returning to the app from background
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+            checkForUpdates();
         }
     });
 
@@ -483,19 +477,106 @@ function swipeLeft(){
     }   
 }
 
-function loadInitialData() {
-    // Load initial content or make API calls
-    fetch('./book.json')
-        .then(response => response.json())
-        .then(data => {
-            songs = data;
-            populateIndex();
+// Apply freshly loaded or updated song data to the DOM and lookup map
+function applySongData(data, rawText, isRefresh) {
+    lastBookText = rawText;
+    songs = data;
+
+    // Rebuild the lookup map so song numbers resolve cleanly
+    songMapByNumber.clear();
+    songs.forEach((song, index) => {
+        songMapByNumber.set(song.number, index);
+    });
+
+    // Clear and rebuild the song index list
+    document.getElementById('songs').innerHTML = '';
+    populateIndex();
+
+    if (!isRefresh) {
+        displayScreen();
+        return;
+    }
+
+    // Preserve the user's place when refreshing in the background
+    const songIndex = songMapByNumber.get(currentSong) ?? songMapByNumber.get(String(currentSong));
+    if (songIndex !== undefined) {
+        const updatedSong = songs[songIndex];
+        const listElement = document.getElementById('s' + updatedSong.number);
+        if (listElement) {
+            listElement.classList.add('highlightme');
+        }
+        // If the user is currently viewing lyrics, re-render that song in case its text changed
+        if (activeArea === 'lyricsArea') {
+            addLyricElement(updatedSong);
+        }
+    } else if (songs.length > 0) {
+        // Fallback if the previously viewed song number was removed from book.json
+        currentSong = songs[0].number;
+        if (activeArea === 'lyricsArea') {
+            activeArea = 'songArea';
             displayScreen();
-            // Create a Map for rapid lookup by ID
-            // so then you can get any user by ID instantly
-            songs.forEach((song,index) => {songMapByNumber.set(song.number, index)});
+        }
+    }
+
+    // If the user is currently viewing search results, refresh them against the updated songs
+    if (activeArea === 'resultsArea' && document.getElementById('myInput').value.trim().length > 0) {
+        findButtonClick();
+    }
+
+    showToast('Song book updated.');
+}
+
+function loadInitialData() {
+    lastUpdateCheck = Date.now();
+    // Load initial content
+    fetch('./book.json')
+        .then(response => {
+            if (!response.ok) {
+                throw new Error('Failed to load book.json: ' + response.status);
+            }
+            return response.text();
+        })
+        .then(text => {
+            const data = JSON.parse(text);
+            applySongData(data, text, false);
         })
         .catch(error => console.error('Error loading JSON:', error));
+}
+
+// Silently check for updated book.json and service worker when the app becomes visible again
+async function checkForUpdates() {
+    if (!navigator.onLine) return;
+    if (isCheckingForUpdate) return;
+    if (Date.now() - lastUpdateCheck < UPDATE_CHECK_COOLDOWN_MS) return;
+
+    isCheckingForUpdate = true;
+    lastUpdateCheck = Date.now();
+
+    try {
+        // Check if sw.js itself has been updated on the server
+        if (swRegistration) {
+            swRegistration.update().catch(() => {});
+        }
+
+        // Fetch book.json (sw.js serves Network-First with cache fallback)
+        const response = await fetch('./book.json', { cache: 'no-cache' });
+        if (!response.ok) return;
+
+        const text = await response.text();
+
+        // Only update the screen if the file content actually changed
+        if (text === lastBookText) return;
+
+        const data = JSON.parse(text);
+        if (!Array.isArray(data) || data.length === 0) return;
+
+        applySongData(data, text, true);
+    } catch (error) {
+        // Stay quiet on network/offline errors so the user is not interrupted
+        console.warn('Background update check skipped:', error);
+    } finally {
+        isCheckingForUpdate = false;
+    }
 }
 
 // Toast notification
