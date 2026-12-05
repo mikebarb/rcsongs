@@ -17,3 +17,14 @@ Assuming:
     localhost-key.pem contains the private key
 
     npx http-server . -a 127.0.0.1 -p 8443 -S -C localhost.pem -K localhost-key.pem -c-1
+
+ ## Published Site
+
+ This appliction is pushed to github and immediately picked up by the netlify web site. You can connect and log into this site with:
+ 
+     https://app.netlify.com/projects/rcsongs/overview
+
+The url to access this web site is:
+
+    https://rcsongs.netlify.app/
+
